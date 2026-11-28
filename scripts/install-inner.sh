@@ -498,7 +498,7 @@ check "  ...terms 2026-11-15.1 recorded with enrollment=yes" sh -c 'grep -qx "te
 put_etoken /tmp/etoken
 expect 0 "the enrollment token is not used" "enroll again: programs with a token keep it, no enrollment request" \
 	pipe5 --scan os,docker --enroll-token-file /root/smoke-enroll $sigflag --yes --no-run
-check "  ...still one enrollment, file deleted" sh -c '[ "$(grep -c "enrollment enrolled" /tmp/fakesmoke5.log)" = 1 ] && ! [ -e /root/smoke-enroll ]'
+check "  ...still one enrollment, unused file kept" sh -c '[ "$(grep -c "enrollment enrolled" /tmp/fakesmoke5.log)" = 1 ] && [ -e /root/smoke-enroll ] && grep -q "kept the enrollment token file /root/smoke-enroll (not used)" /tmp/out'
 put_etoken /tmp/etoken
 expect 0 "reinstall: the existing host was recognized" "--replace-token --enroll-token-file enrolls again: a reinstall" \
 	pipe5 --scan os --replace-token --enroll-token-file /root/smoke-enroll $sigflag --yes --no-run

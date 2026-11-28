@@ -115,8 +115,11 @@ var hints = map[int]string{
 const CodeEnrollmentPending = "ENROLLMENT_PENDING"
 
 // PendingMessage is what the collectors print for CodeEnrollmentPending: not a failure, the next
-// run tries again.
-const PendingMessage = "this host is waiting for approval in Smoke (an Admin approves enrolled hosts on the project page); nothing was stored, the next run tries again"
+// run tries again. unit is the program's systemd service, to report at once after approval.
+func PendingMessage(unit string) string {
+	return "this host is waiting for approval in Smoke (an Admin approves enrolled hosts on the project page); " +
+		"nothing was stored. After approval the daily timer reports, or report at once with: sudo systemctl start " + unit
+}
 
 // IsEnrollmentPending reports whether err is the 403 ENROLLMENT_PENDING refusal.
 func IsEnrollmentPending(err error) bool {

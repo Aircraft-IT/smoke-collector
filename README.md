@@ -163,7 +163,7 @@ host: see [Deploying to many hosts](#deploying-to-many-hosts).
 | `--lockfile PATH` | With `lockfiles`: an absolute directory or lockfile path. Repeatable, at most 50; letters, digits and `. _ - / @ +` only (edit the configuration by hand for others). The paths given replace the configured ones; `--lockfile none` clears them. Without it, an upgrade keeps the configured paths. With `lockfiles` and no path at all, `install.sh` asks at the terminal, or stops without one. |
 | `--token-file FILE` | Read `smoke-collector`'s token from FILE (with only `docker` chosen: the container collector's). Without it, a reinstall or upgrade keeps the existing token. |
 | `--containers-token-file FILE` | Read the container collector's token from FILE. |
-| `--enroll-token-file FILE` | (0.6.0+) Enroll this host with the project enrollment token in FILE (one line, mode 0600) and get each program's token from Smoke ([Deploying to many hosts](#deploying-to-many-hosts)). Not with `--token-file` or `--containers-token-file`. FILE is deleted after a successful installation. |
+| `--enroll-token-file FILE` | (0.6.0+) Enroll this host with the project enrollment token in FILE (one line, mode 0600) and get each program's token from Smoke ([Deploying to many hosts](#deploying-to-many-hosts)). Not with `--token-file` or `--containers-token-file`. FILE is deleted after a successful installation that used it; it is kept when every program already had a token (0.6.1). |
 | `--name NAME` | With `--enroll-token-file`: the asset name in Smoke (default: the hostname). 1 to 100 letters, digits, `. _ -` and spaces, not starting or ending with a space. |
 | `--replace-token` | (0.3.1+) Replace the token of each program this run installs that already has one: ask for the new token at the terminal (or read it from the token file). Smoke revokes the program's older token on this host after the new one's first successful report. |
 | `--containers` | The same as `--scan docker`. |
@@ -279,8 +279,10 @@ by root); like every token it is never accepted on the command line. On the firs
    enrollment token file. Later runs use the host's own tokens; revoking the enrollment token or
    its expiry does not affect hosts that are already enrolled.
 
-A program that already has a token keeps it (running the playbook again is harmless; the file is
-still deleted); `--replace-token` enrolls again and replaces the tokens. Lockfile paths differ per
+A program that already has a token keeps it (running the playbook again is harmless). The
+enrollment token file is then not used and is kept (0.6.1): if a kept token no longer works (its
+first run is refused with `401`), `install.sh` says so, and the same command with
+`--replace-token` enrolls the host and replaces the tokens. Delete the file once the host reports. Lockfile paths differ per
 host and are not part of enrollment: add `--scan os,lockfiles --lockfile PATH` where needed.
 
 Enrollment is refused, nothing is installed, the enrollment token file is kept and `install.sh`
@@ -294,7 +296,9 @@ and Admins are notified). At most 60 enrollments a minute per token: a `429` is 
 the project's approval list. `install.sh` says so, and until an Admin approves the host every
 report is answered `403 ENROLLMENT_PENDING`: both collectors print one line saying the host waits
 for approval in Smoke and exit 0 (so systemd does not mark the unit failed), and the next daily
-run tries again. Enrolling the same host again while it waits gives it fresh tokens (still
+run tries again. Nothing is reported before approval, so the new asset stays empty until then: after
+approving, start the service on the host to report at once (`sudo systemctl start
+smoke-collector.service`, and `smoke-container-collector.service`), or wait for the daily timer. Enrolling the same host again while it waits gives it fresh tokens (still
 pending). A rejection revokes the host's tokens.
 
 **What enrollment sends** (shown in the installation terms when `--enroll-token-file` is used):
