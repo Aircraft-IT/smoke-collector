@@ -239,7 +239,7 @@ func (a *app) uploadFailed(what string, err error) int {
 	if upload.IsEnrollmentPending(err) {
 		// Not a failure: systemd must not mark the unit failed; the next run tries again.
 		a.pending = true
-		fmt.Fprintf(a.stdout, "smoke-collector: %s: %s\n", what, upload.PendingMessage)
+		fmt.Fprintf(a.stdout, "smoke-collector: %s: %s\n", what, upload.PendingMessage("smoke-collector.service"))
 		return exitOK
 	}
 	a.errorf("%s: %v", what, err)

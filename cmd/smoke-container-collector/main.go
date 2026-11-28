@@ -223,7 +223,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return exitOK
 	case upload.IsEnrollmentPending(err):
 		// Not a failure: systemd must not mark the unit failed; the next run tries again.
-		fmt.Fprintf(a.stdout, "%s: report: %s\n", program, upload.PendingMessage)
+		fmt.Fprintf(a.stdout, "%s: report: %s\n", program, upload.PendingMessage("smoke-container-collector.service"))
 		return exitOK
 	case errors.As(err, &rejected):
 		a.errorf("%v", err)

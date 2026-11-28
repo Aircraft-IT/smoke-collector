@@ -1792,9 +1792,12 @@ if [ "$DO_C" = 1 ]; then
 	schedule
 fi
 
-# The installation succeeded: each program has its own token now, so the enrollment token file
-# is not needed on this host any more.
-if [ -n "$ENROLL_TOKEN_FILE" ]; then
+# The installation succeeded with tokens from the enrollment: the enrollment token file is not
+# needed on this host any more. Not used (every program kept its token): it stays, in case a kept
+# token no longer works and the command is run again with --replace-token.
+if [ -n "$ENROLL_TOKEN_FILE" ] && [ "$ENROLLING" = 0 ]; then
+	say "kept the enrollment token file $ENROLL_TOKEN_FILE (not used); delete it once this host reports"
+elif [ -n "$ENROLL_TOKEN_FILE" ]; then
 	if rm -f -- "$ENROLL_TOKEN_FILE"; then
 		say "deleted the enrollment token file $ENROLL_TOKEN_FILE"
 	else
@@ -1827,7 +1830,7 @@ first_run() {
 	case $RC in
 	0)
 		if [ "$ENROLL_STATUS" = pending ]; then
-			say "$PROG: first run done; until an Admin approves this host in Smoke its reports wait (see above)"
+			say "$PROG: first run done; until an Admin approves this host in Smoke its reports wait. After approval: sudo systemctl start ${PROG}.service (or wait for the daily timer)"
 		else
 			say "$PROG: the first report was accepted"
 		fi
@@ -1844,7 +1847,12 @@ first_run() {
 			warn "$PROG first run: collecting the package list failed"
 		fi
 		;;
-	3) warn "$PROG first run: Smoke rejected a report (see the message above)" ;;
+	3)
+		warn "$PROG first run: Smoke rejected a report (see the message above)"
+		if [ -n "$ENROLL_TOKEN_FILE" ] && [ "$ENROLLING" = 0 ]; then
+			warn "$PROG kept the token it already had; to enroll with $ENROLL_TOKEN_FILE instead, run the same command again with --replace-token"
+		fi
+		;;
 	4) warn "$PROG first run: network or server error; the timer will try again" ;;
 	*) warn "$PROG first run failed (exit code $RC)" ;;
 	esac
