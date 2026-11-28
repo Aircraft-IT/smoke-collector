@@ -109,6 +109,9 @@ and `--scan os` leaves the container collector alone (remove it with `--uninstal
 With `os` or `lockfiles` in it, `--scan` replaces `smoke-collector`'s scan list, so
 `--scan lockfiles` turns OS package scanning off.
 
+To install on many hosts with one command, use a project enrollment token instead of a token per
+host: see [Deploying to many hosts](#deploying-to-many-hosts).
+
 `install.sh` (POSIX sh) then:
 
 0. shows the installation terms for the chosen items only (what it installs, what it collects
@@ -119,19 +122,29 @@ With `os` or `lockfiles` in it, `--scan` replaces `smoke-collector`'s scan list,
    `/etc/smoke-collector/terms-accepted` or `containers.terms-accepted`. A later run asks again
    only when `TERMS_VERSION` in `install.sh` changes (0.3.0: `2026-11-13.2`, which adds the
    lockfile section; 0.4.0: `2026-11-15.1`, which adds the image labels the container collector
-   sends; each time every host is asked once more) or an item is chosen that the record does
-   not cover. Without a terminal, read them with `--show-terms --scan LIST` and accept with
+   sends; each time every host is asked once more) or an item is chosen that the record does not
+   cover. The host enrollment part (0.6.0) is shown only with `--enroll-token-file` and does not
+   change the version: an enrolling run asks again when the record lacks `enrollment=yes`, other
+   hosts are not asked again. Without a terminal, read them with `--show-terms --scan LIST` and accept with
    `--accept-terms`;
 1. downloads `LATEST`, the binaries for the host architecture (`amd64` or `arm64`), `SHA256SUMS`
    and `SHA256SUMS.minisig`;
 2. verifies the minisign signature of `SHA256SUMS` with `openssl` (OpenSSL 3; Alpine:
    `apk add openssl`), so minisign is not needed on the host;
 3. checks each binary's SHA-256;
+
+   With `--enroll-token-file` (0.6.0+), it then runs the downloaded binary's `enroll` command
+   (`smoke-collector`'s, or the container collector's when only `docker` is chosen) for each
+   program that has no token yet (all of them with `--replace-token`), prints the asset name,
+   whether Smoke recognized a reinstall and, when approval is required, that the host waits for
+   approval, and uses the issued tokens in step 4 (see
+   [Deploying to many hosts](#deploying-to-many-hosts));
 4. asks for the tokens on the terminal with echo off, `smoke-collector`'s first, then the
    container collector's; each prompt names its program. A token is never accepted as a
    command-line argument. For unattended installs use `--token-file FILE` (smoke-collector) and
-   `--containers-token-file FILE`. A program that is already installed keeps its token and is not
-   asked, unless `--replace-token` is given ([Replacing a token](#replacing-a-token));
+   `--containers-token-file FILE`, or `--enroll-token-file FILE` to get them from Smoke. A
+   program that is already installed keeps its token and is not asked, unless `--replace-token`
+   is given ([Replacing a token](#replacing-a-token));
 5. creates the `smoke-collector` system user, installs `/usr/local/bin/smoke-collector`, and
    writes `/etc/smoke-collector/config` with mode `0640 root:smoke-collector`, including `scan=`
    and the `lockfile=` lines. With lockfiles it checks, as `smoke-collector`, that each path can
@@ -140,7 +153,8 @@ With `os` or `lockfiles` in it, `--scan` replaces `smoke-collector`'s scan list,
    4 hours, `Persistent=true`), plus the [lockfile drop-in](#paths-under-home) when needed.
    Without systemd (Alpine with OpenRC, for example) it installs a cron entry at a random time of
    day instead;
-7. runs each program once and shows the result.
+7. deletes the `--enroll-token-file` file (it is kept when `install.sh` stops earlier), then runs
+   each program once and shows the result.
 
 | Option | Meaning |
 | --- | --- |
@@ -149,6 +163,8 @@ With `os` or `lockfiles` in it, `--scan` replaces `smoke-collector`'s scan list,
 | `--lockfile PATH` | With `lockfiles`: an absolute directory or lockfile path. Repeatable, at most 50; letters, digits and `. _ - / @ +` only (edit the configuration by hand for others). The paths given replace the configured ones; `--lockfile none` clears them. Without it, an upgrade keeps the configured paths. With `lockfiles` and no path at all, `install.sh` asks at the terminal, or stops without one. |
 | `--token-file FILE` | Read `smoke-collector`'s token from FILE (with only `docker` chosen: the container collector's). Without it, a reinstall or upgrade keeps the existing token. |
 | `--containers-token-file FILE` | Read the container collector's token from FILE. |
+| `--enroll-token-file FILE` | (0.6.0+) Enroll this host with the project enrollment token in FILE (one line, mode 0600) and get each program's token from Smoke ([Deploying to many hosts](#deploying-to-many-hosts)). Not with `--token-file` or `--containers-token-file`. FILE is deleted after a successful installation. |
+| `--name NAME` | With `--enroll-token-file`: the asset name in Smoke (default: the hostname). 1 to 100 letters, digits, `. _ -` and spaces, not starting or ending with a space. |
 | `--replace-token` | (0.3.1+) Replace the token of each program this run installs that already has one: ask for the new token at the terminal (or read it from the token file). Smoke revokes the program's older token on this host after the new one's first successful report. |
 | `--containers` | The same as `--scan docker`. |
 | `--docker-host unix:///PATH` | With `docker`: see [Narrowing Docker access further](#narrowing-docker-access-further). |
@@ -236,11 +252,136 @@ program's older collector tokens of that host (audited as `api_token.revoked`); 
 later than the one reporting, and `smoke-collector`'s tokens renamed by hand, are left alone.
 By hand: edit `token=` in `/etc/smoke-collector/config` (or `containers.config`) with `sudoedit`.
 
+### Deploying to many hosts
+
+An Owner or Admin creates an **enrollment token** on the project page in Smoke: a name, a host
+limit (1 to 1,000), an expiry (default 30 days, at most 90), what it may install (OS packages,
+Docker containers) and, optionally, that new hosts need approval. It is shown once. The same
+install command then works on every host (collector 0.6.0+):
+
+```sh
+curl -fsSL https://smoke.example.com/downloads/collector/install.sh | sudo sh -s -- --url https://smoke.example.com \
+  --scan os,docker --enroll-token-file /root/smoke-enroll --accept-terms
+```
+
+Your deployment tool puts the enrollment token in a file on the host (one line, mode 0600, owned
+by root); like every token it is never accepted on the command line. On the first run each host:
+
+1. sends `POST /api/v1/collector/enroll` with the enrollment token, its hostname, a SHA-256 hash
+   of its machine-id and the programs to install (below);
+2. Smoke creates a host asset in the token's project, named after the hostname (or `--name`; a
+   number is added when the project already has that name), and issues one upload-only token per
+   program, named as on the host page. When the project already has an asset with the same
+   machine-id hash and hostname, it is a **reinstall**: that asset is kept, new tokens are issued
+   and the old ones revoked. The same hash with another hostname (VMs cloned from one image)
+   creates a new asset, and both asset pages say so;
+3. `install.sh` writes the tokens into each program's configuration as usual and deletes the
+   enrollment token file. Later runs use the host's own tokens; revoking the enrollment token or
+   its expiry does not affect hosts that are already enrolled.
+
+A program that already has a token keeps it (running the playbook again is harmless; the file is
+still deleted); `--replace-token` enrolls again and replaces the tokens. Lockfile paths differ per
+host and are not part of enrollment: add `--scan os,lockfiles --lockfile PATH` where needed.
+
+Enrollment is refused, nothing is installed, the enrollment token file is kept and `install.sh`
+exits 1 with the reason when the token is invalid, expired or revoked (`UNAUTHENTICATED`), does
+not allow a chosen program (`ENROLLMENT_PROGRAM_NOT_ALLOWED`), its host limit is reached
+(`ENROLLMENT_HOST_LIMIT`), or the plan's asset limit is reached (`ENROLLMENT_ASSET_LIMIT`; Owners
+and Admins are notified). At most 60 enrollments a minute per token: a `429` is retried after
+`Retry-After`, as are network errors and `5xx` (3 retries).
+
+**Approval.** When the enrollment token requires approval, the host gets its tokens but waits in
+the project's approval list. `install.sh` says so, and until an Admin approves the host every
+report is answered `403 ENROLLMENT_PENDING`: both collectors print one line saying the host waits
+for approval in Smoke and exit 0 (so systemd does not mark the unit failed), and the next daily
+run tries again. Enrolling the same host again while it waits gives it fresh tokens (still
+pending). A rejection revokes the host's tokens.
+
+**What enrollment sends** (shown in the installation terms when `--enroll-token-file` is used):
+
+| Field | Value |
+| --- | --- |
+| `hostname` | `os.Hostname()` (the kernel hostname), at most 253 characters |
+| `machineIdHash` | lowercase hex SHA-256 of `smoke-collector machine-id:` followed by the trimmed contents of `/etc/machine-id`, else `/var/lib/dbus/machine-id`; left out when neither exists. The machine-id itself is never sent or printed. Smoke hashes it again with the project ID before storing it, so projects cannot be compared |
+| `name` | `--name`, when given |
+| `programs` | `collector` (`smoke-collector`) and/or `containers` (`smoke-container-collector`) |
+
+With the usual `User-Agent` and `X-Smoke-Collector-Version` headers. To check a host's hash:
+`printf 'smoke-collector machine-id:%s' "$(cat /etc/machine-id)" | sha256sum`.
+
+Clones of one VM image share a machine-id. Give each clone its own before enrolling (on systemd
+hosts: `rm /etc/machine-id && systemd-machine-id-setup`; cloud images usually do this at first
+boot).
+
+#### Ansible
+
+```yaml
+- name: Install the Smoke collectors
+  hosts: servers
+  become: true
+  vars:
+    smoke_url: https://smoke.example.com
+  tasks:
+    - name: Put the enrollment token on the host
+      ansible.builtin.copy:
+        content: "{{ smoke_enroll_token }}\n"   # from Ansible Vault
+        dest: /root/smoke-enroll
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Install (enrolls on the first run; the token file is deleted afterwards)
+      ansible.builtin.shell: >
+        curl -fsSL {{ smoke_url }}/downloads/collector/install.sh |
+        sh -s -- --url {{ smoke_url }} --scan os,docker
+        --enroll-token-file /root/smoke-enroll --accept-terms
+      args:
+        creates: /etc/smoke-collector/config
+```
+
+Remove `creates:` to upgrade on every play (a host that already has its tokens keeps them).
+
+#### cloud-init
+
+```yaml
+#cloud-config
+write_files:
+  - path: /root/smoke-enroll
+    owner: root:root
+    permissions: "0600"
+    content: |
+      smk_...
+runcmd:
+  - curl -fsSL https://smoke.example.com/downloads/collector/install.sh | sh -s -- --url https://smoke.example.com --scan os,docker --enroll-token-file /root/smoke-enroll --accept-terms
+```
+
+The user data holds the enrollment token: keep the token's host limit and expiry short, and
+revoke it once the hosts are enrolled.
+
+#### SSH loop
+
+```sh
+# hosts.txt: one host per line; the enrollment token is in ./smoke-enroll (mode 0600).
+while read -r host; do
+  scp -q ./smoke-enroll "$host":/tmp/smoke-enroll </dev/null &&
+  ssh -n "$host" 'sudo install -m 0600 -o root -g root /tmp/smoke-enroll /root/smoke-enroll && rm -f /tmp/smoke-enroll &&
+    curl -fsSL https://smoke.example.com/downloads/collector/install.sh |
+    sudo sh -s -- --url https://smoke.example.com --scan os,docker --enroll-token-file /root/smoke-enroll --accept-terms' ||
+  echo "FAILED: $host"
+done <hosts.txt
+```
+
+Read the terms first with `install.sh --show-terms --scan os,docker --enroll-token-file FILE`
+(no root needed); `--accept-terms` accepts them on every host.
+
 ## Commands
 
 ```text
 smoke-collector run [--dry-run] [--config PATH] [--insecure-http]
 smoke-collector print-config [--config PATH] [--insecure-http]
+smoke-collector enroll --url URL --token-file FILE --programs collector,containers --output FILE
+                       [--name NAME] [--insecure-http]
 smoke-collector version
 ```
 
@@ -255,12 +396,20 @@ smoke-collector version
   cannot read the file, it says so and shows the OS report).
 - `print-config` shows the effective settings and where each came from, including `scan` and the
   lockfile paths. Only the first 8 characters of the token are shown.
+- `enroll` (0.6.0+; `smoke-container-collector enroll` is the same) exchanges the enrollment
+  token in `--token-file` (one line) for this host's tokens
+  ([Deploying to many hosts](#deploying-to-many-hosts)); `install.sh --enroll-token-file` runs
+  it. It writes `--output` with mode 0600 as `key=value` lines: `status=` (`enrolled` or
+  `pending`), `reinstall=` (`true`/`false`), `asset_id=` (empty while pending), `asset_name=`,
+  `collector_token=` and `containers_token=` (empty when not requested). It never prints a
+  token or the machine-id. Exit codes: 0 enrolled (also pending), 1 usage or configuration
+  error, 3 refused by Smoke, 4 network or server error.
 
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Every report was uploaded (`created`, or Smoke already had it: `unchanged`) |
+| 0 | Every report was uploaded (`created`, or Smoke already had it: `unchanged`), or the host waits for enrollment approval (`403 ENROLLMENT_PENDING`: one line says so, nothing else is sent, the next run tries again) |
 | 1 | Configuration error (nothing is collected or sent) |
 | 2 | Collecting the OS inventory failed |
 | 3 | Smoke rejected an upload (4xx, not retried): bad token, wrong asset, malformed report, rate limit; for lockfiles also 404 from a Smoke without the lockfile endpoint |
@@ -392,7 +541,10 @@ and by `--uninstall`. Cron hosts have no sandbox; only the account's permissions
 ## Security notes
 
 - The token is used only in the `Authorization` header. It is never logged and never appears in
-  error messages. Text returned by the server is scrubbed of it before it is printed.
+  error messages. Text returned by the server is scrubbed of it before it is printed. The same
+  holds for the enrollment token; the tokens issued at enrollment are written only to the 0600
+  `--output` file, from which `install.sh` copies them into the configuration.
+- Enrollment sends a SHA-256 hash of the machine-id (with a fixed prefix), never the machine-id itself.
 - The collector needs no root and no capability. To find service packages it reads `/proc`
   (cgroup, cmdline, and maps where the kernel allows it), the ELF headers of service programs
   and libraries (regular files of at most 256 MB, opened read-only and non-blocking) and the dpkg
@@ -565,7 +717,8 @@ smoke-container-collector/<version> (linux/<arch>)`, a body like
 
 An empty list is still sent when nothing runs (Smoke then removes the deployment links).
 `smoke-container-collector run --dry-run` prints exactly this body; exit codes are the same as
-smoke-collector's (2: Docker not reachable).
+smoke-collector's (2: Docker not reachable; 0 with one line while an enrolled host waits for
+approval).
 
 ### Narrowing Docker access further
 

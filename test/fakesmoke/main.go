@@ -6,6 +6,7 @@
 // POST /api/v1/collector/containers (the container collector) and, with
 // -docker-socket, serves a minimal Docker Engine API on that unix socket: one running container
 // whose files are this machine's own (see docker.go).
+// With -enroll-token-file it also implements POST /api/v1/collector/enroll (see enroll.go).
 // It never prints the token. Test use only.
 package main
 
@@ -38,6 +39,9 @@ func main() {
 	saveLockfiles := flag.String("save-lockfiles", "", "write the last accepted lockfile report here")
 	dockerSocket := flag.String("docker-socket", "", "serve a fake Docker Engine API on this unix socket")
 	dockerGroup := flag.Int("docker-gid", -1, "group of the fake Docker socket (mode 0660)")
+	enrollTokenFile := flag.String("enroll-token-file", "", "file holding the accepted enrollment token (enables /collector/enroll)")
+	pendingFile := flag.String("pending-file", "", "while this file exists, enrollments are pending and reports get 403 ENROLLMENT_PENDING")
+	saveEnroll := flag.String("save-enroll", "", "write the last enrollment request here")
 	flag.Parse()
 	tok, err := os.ReadFile(*tokenFile)
 	if err != nil {
@@ -51,6 +55,15 @@ func main() {
 			log.Fatal(err)
 		}
 		containersToken = strings.TrimSpace(string(ctok))
+	}
+
+	enrollToken := ""
+	if *enrollTokenFile != "" {
+		etok, err := os.ReadFile(*enrollTokenFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		enrollToken = strings.TrimSpace(string(etok))
 	}
 
 	var mu sync.Mutex
@@ -211,10 +224,11 @@ func main() {
 			r.Header.Get("X-Smoke-Collector-Scans"), r.UserAgent())
 		reply(200, map[string]any{"lockfiles": results})
 	})
+	registerEnroll(mux, enrollToken, token, containersToken, *pendingFile, *saveEnroll)
 	if *dockerSocket != "" {
 		go serveDocker(*dockerSocket, *dockerGroup)
 	}
-	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: *addr, Handler: pendingGate(*pendingFile, mux), ReadHeaderTimeout: 5 * time.Second}
 	fmt.Fprintf(os.Stderr, "fakesmoke listening on %s\n", *addr)
 	log.Fatal(srv.ListenAndServe())
 }

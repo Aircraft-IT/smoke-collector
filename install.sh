@@ -27,6 +27,16 @@
 # first, then the container collector's), creates the user, installs the binary and configuration,
 # schedules the daily run and runs it once.
 #
+# Many hosts with one command (--enroll-token-file, collector 0.6.0+): instead of a token per host,
+# give a project enrollment token created on the project page. After the download is verified, the
+# downloaded binary's enroll command sends this host's hostname, a SHA-256 hash of /etc/machine-id
+# (never the machine-id itself) and the programs to Smoke, which creates the host asset (or finds
+# it again on a reinstall) and returns one token per program; those are written to the
+# configuration as usual and the enrollment token file is deleted after a successful installation.
+# A program that already has a token keeps it (unless --replace-token). When the enrollment token
+# requires approval, the host waits for an Admin in Smoke: its reports are refused until then, which
+# the collectors treat as "try again on the next run" (exit 0).
+#
 # Before anything is downloaded or changed, the installation terms for the chosen items (what is
 # installed, what is collected and sent, your responsibilities, the disclaimer) are shown and must
 # be accepted by typing y once. Each program records the acceptance, with the version and the items
@@ -47,6 +57,13 @@
 #                        Without it, an existing installation keeps its token.
 #   --containers-token-file FILE
 #                        read the container collector's token from FILE.
+#   --enroll-token-file FILE
+#                        enroll this host with the project enrollment token in FILE (one line,
+#                        mode 0600) and get each program's token from Smoke (0.6.0+). Not with
+#                        --token-file or --containers-token-file. FILE is deleted after a
+#                        successful installation (kept when install.sh stops).
+#   --name NAME          with --enroll-token-file: the asset name in Smoke (default: the
+#                        hostname); 1-100 letters, digits, . _ - and spaces.
 #   --replace-token      replace the token of each program this run installs that already has
 #                        one: ask for the new token at the terminal (or read it from the token
 #                        file). Smoke revokes the old token after the new one's first report.
@@ -100,6 +117,12 @@ MAX_LOCKFILES=50
 URL=""
 TOKEN_FILE=""
 C_TOKEN_FILE=""
+ENROLL_TOKEN_FILE=""
+ENROLL_NAME=""
+NAME_GIVEN=0
+ENROLLING=0
+ENROLL_PROGRAMS=""
+ENROLL_STATUS=""
 REPLACE_TOKEN=0
 VERSION=""
 SKIP_SIGNATURE=0
@@ -146,7 +169,8 @@ usage() {
 		sed -n '2,/^set -eu/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'
 	else
 		echo "Options: --url URL [--scan os,lockfiles,docker] [--lockfile PATH|none]... [--token-file FILE]"
-		echo "         [--containers-token-file FILE] [--replace-token] [--version VERSION] [--skip-signature]"
+		echo "         [--containers-token-file FILE] [--enroll-token-file FILE [--name NAME]]"
+		echo "         [--replace-token] [--version VERSION] [--skip-signature]"
 		echo "         [--no-service]"
 		echo "         [--no-run] [--insecure-http] [--accept-terms] [--lang zh-TW|en]"
 		echo "         [--containers] [--docker-host unix:///PATH]"
@@ -210,6 +234,10 @@ while [ $# -gt 0 ]; do
 	--token-file=*) TOKEN_FILE=${1#*=}; shift ;;
 	--containers-token-file) need_value "$@"; C_TOKEN_FILE=$2; shift 2 ;;
 	--containers-token-file=*) C_TOKEN_FILE=${1#*=}; shift ;;
+	--enroll-token-file) need_value "$@"; ENROLL_TOKEN_FILE=$2; shift 2 ;;
+	--enroll-token-file=*) ENROLL_TOKEN_FILE=${1#*=}; shift ;;
+	--name) [ $# -ge 2 ] || die "--name needs a value"; ENROLL_NAME=$2; NAME_GIVEN=1; shift 2 ;;
+	--name=*) ENROLL_NAME=${1#*=}; NAME_GIVEN=1; shift ;;
 	--replace-token) REPLACE_TOKEN=1; shift ;;
 	--version) need_value "$@"; VERSION=$2; shift 2 ;;
 	--version=*) VERSION=${1#*=}; shift ;;
@@ -228,12 +256,29 @@ while [ $# -gt 0 ]; do
 	--verify-signature)
 		[ $# -ge 3 ] || die "--verify-signature needs FILE and SIGFILE"
 		VERIFY_FILE=$2; VERIFY_SIG=$3; shift 3 ;;
-	--token | --token=*)
-		die "the token is never given on the command line (it would end up in the shell history and process list); you will be asked for it, or use --token-file" ;;
+	--token | --token=* | --enroll-token | --enroll-token=*)
+		die "a token is never given on the command line (it would end up in the shell history and process list); you will be asked for it, or use --token-file or --enroll-token-file" ;;
 	-h | --help) usage; exit 0 ;;
 	*) die "unknown option: $1 (see --help)" ;;
 	esac
 done
+
+if [ -n "$ENROLL_TOKEN_FILE" ]; then
+	if [ -n "$TOKEN_FILE" ] || [ -n "$C_TOKEN_FILE" ]; then
+		die "--enroll-token-file gets the tokens from Smoke; do not combine it with --token-file or --containers-token-file"
+	fi
+	ENROLLING=1
+fi
+if [ "$NAME_GIVEN" = 1 ]; then
+	[ -n "$ENROLL_TOKEN_FILE" ] || die "--name is only for --enroll-token-file (the asset name of an enrolled host)"
+	if [ -z "$ENROLL_NAME" ] || [ "$(printf '%s/' "$ENROLL_NAME" | tr -d 'A-Za-z0-9._ -')" != / ]; then
+		die "--name may contain only letters, digits, . _ - and spaces (1 to 100 characters)"
+	fi
+	case $ENROLL_NAME in
+	' '* | *' ') die "--name must not start or end with a space" ;;
+	esac
+	[ "${#ENROLL_NAME}" -le 100 ] || die "--name is longer than 100 characters"
+fi
 
 if [ -n "$DOCKER_HOST_OPT" ]; then
 	case $DOCKER_HOST_OPT in
@@ -520,6 +565,18 @@ EOF
   其他檔案內容。
 EOF
 	fi
+	if [ "$ENROLLING" = 1 ]; then
+		cat <<EOF
+  主機登記（使用登記權杖 --enroll-token-file 安裝時）：
+  1. 這台主機的主機名稱，以及 --name 指定的名稱；
+  2. /etc/machine-id（沒有時用 /var/lib/dbus/machine-id）的 SHA-256 雜湊值，
+     不傳送 machine-id 本身。Smoke 用它和主機名稱辨認同一台主機的重新安裝，
+     以及從同一個映像檔複製出來的主機；保存前會再和專案 ID 一起雜湊一次；
+  3. 要安裝的程式。
+  這些資料在安裝時傳送，用來在 Smoke 建立或找回這台主機的資產，並換發這台
+  主機自己的權杖。登記權杖檔案在安裝成功後刪除。
+EOF
+	fi
 	echo "  每次也會傳送收集程式的版本、CPU 架構和掃描項目。"
 	echo "  Smoke 的伺服器紀錄會包含連線的來源 IP 位址與時間。"
 	echo "  實際傳送的內容可以隨時查看："
@@ -725,6 +782,21 @@ EOF
    mounts, network settings, logs or other file contents.
 EOF
 	fi
+	if [ "$ENROLLING" = 1 ]; then
+		cat <<EOF
+   Host enrollment (when installing with an enrollment token,
+   --enroll-token-file):
+   a. this host's hostname, and the name given with --name;
+   b. a SHA-256 hash of /etc/machine-id (or /var/lib/dbus/machine-id), never
+      the machine-id itself. Smoke uses it with the hostname to recognize a
+      reinstall of the same host and hosts cloned from one image; it hashes
+      it again with the project ID before storing it;
+   c. the programs to install.
+   They are sent at installation to create or find this host's asset in
+   Smoke and to issue this host's own tokens. The enrollment token file is
+   deleted after a successful installation.
+EOF
+	fi
 	cat <<EOF
    Each report also carries the collector's version, CPU architecture and
    scanned items. Smoke's server logs record the connecting IP address and
@@ -825,9 +897,11 @@ terms_text() {
 	if [ "$TERMS_LANG" = zh-TW ]; then terms_zh; else terms_en; fi
 }
 
-# terms_covered FILE ITEMS: 0 when FILE records this terms version for every item of ITEMS.
+# terms_covered FILE ITEMS: 0 when FILE records this terms version for every item of ITEMS (and,
+# when enrolling, that the terms with the enrollment section were accepted).
 terms_covered() {
 	[ -f "$1" ] && grep -qx "terms_version=$TERMS_VERSION" "$1" || return 1
+	if [ "$ENROLLING" = 1 ] && ! grep -qx "enrollment=yes" "$1"; then return 1; fi
 	recorded=$(sed -n 's/^scans=//p' "$1" | sed -n 1p)
 	for it in $(printf '%s' "$2" | tr , ' '); do
 		case ",$recorded," in
@@ -884,6 +958,7 @@ record_terms() {
 		echo "# Installation terms accepted for $PROG, written by install.sh."
 		echo "terms_version=$TERMS_VERSION"
 		echo "scans=$PROG_SCANS"
+		if [ "$ENROLLING" = 1 ]; then echo "enrollment=yes"; fi
 		echo "accepted_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 		echo "accepted_with=$TERMS_HOW"
 		echo "language=$TERMS_LANG"
@@ -1178,6 +1253,21 @@ for f in "$OS_TOKEN_FILE" "$CT_TOKEN_FILE"; do
 	if [ -n "$f" ] && { ! [ -f "$f" ] || ! [ -r "$f" ]; }; then die "cannot read the token file $f"; fi
 done
 
+# --enroll-token-file: the programs of this run that need a token from Smoke. One that already has a
+# token in its configuration keeps it, unless --replace-token (as read_token does).
+if [ -n "$ENROLL_TOKEN_FILE" ]; then
+	{ [ -f "$ENROLL_TOKEN_FILE" ] && [ -r "$ENROLL_TOKEN_FILE" ]; } || die "cannot read the enrollment token file $ENROLL_TOKEN_FILE"
+	has_token() { [ -f "$1" ] && grep -Eq '^[[:space:]]*(token|token_file)[[:space:]]*=' "$1"; }
+	if [ "$DO_OS" = 1 ] && { [ "$REPLACE_TOKEN" = 1 ] || ! has_token "$OS_CONF"; }; then ENROLL_PROGRAMS=collector; fi
+	if [ "$DO_C" = 1 ] && { [ "$REPLACE_TOKEN" = 1 ] || ! has_token "$CONTAINERS_CONF"; }; then
+		ENROLL_PROGRAMS="${ENROLL_PROGRAMS:+$ENROLL_PROGRAMS,}containers"
+	fi
+	if [ -z "$ENROLL_PROGRAMS" ]; then
+		ENROLLING=0
+		say "every program of this run already has a token; the enrollment token is not used (--replace-token to get new ones)"
+	fi
+fi
+
 # The terms (privileges, data, disclaimer) are accepted after the checks above and before
 # anything is downloaded or changed.
 confirm_terms
@@ -1224,6 +1314,43 @@ for prog in $PROGS; do
 	chmod 0755 "$WORK/$FILE"
 	"$WORK/$FILE" version >/dev/null 2>&1 || die "the downloaded binary $FILE does not run on this machine"
 done
+
+# --- 3a. enrollment (--enroll-token-file) -------------------------------------------------------
+
+# enroll_value KEY: KEY's value in the enroll command's output (never evaluated).
+enroll_value() { sed -n "s/^$1=//p" "$WORK/enrollment" | sed -n 1p; }
+
+if [ -n "$ENROLL_PROGRAMS" ]; then
+	# Either downloaded binary can enroll; smoke-collector's when it is there.
+	if [ "$DO_OS" = 1 ]; then enroll_bin="$WORK/smoke-collector_linux_$ARCH"; else enroll_bin="$WORK/smoke-container-collector_linux_$ARCH"; fi
+	"$enroll_bin" help 2>/dev/null | grep -q ' enroll --url' ||
+		die "collector $VERSION cannot enroll hosts (--enroll-token-file needs 0.6.0 or later); nothing installed"
+	set -- enroll --url "$URL" --token-file "$ENROLL_TOKEN_FILE" --programs "$ENROLL_PROGRAMS" --output "$WORK/enrollment"
+	if [ -n "$ENROLL_NAME" ]; then set -- "$@" "--name=$ENROLL_NAME"; fi
+	if [ "$INSECURE_HTTP" = 1 ]; then set -- "$@" --insecure-http; fi
+	say "enrolling this host in Smoke (programs: $ENROLL_PROGRAMS)"
+	# Its own summary line is replaced by the lines below; its errors (stderr) say why it failed.
+	"$enroll_bin" "$@" >/dev/null || die "enrollment failed (see the message above); nothing installed, $ENROLL_TOKEN_FILE kept"
+	ENROLL_STATUS=$(enroll_value status)
+	asset=$(enroll_value asset_name)
+	if [ "$(enroll_value reinstall)" = true ]; then
+		say "enrolled as asset \"$asset\" (reinstall: the existing host was recognized; its older tokens are revoked)"
+	else
+		say "enrolled as asset \"$asset\" (new host)"
+	fi
+	if [ "$ENROLL_STATUS" = pending ]; then
+		say "this host waits for approval in Smoke: an Admin approves it on the project page; until then its reports are refused and the scheduled run tries again"
+	fi
+	# The tokens go through the usual token files (0600, in the private work directory).
+	(
+		umask 077
+		case ,$ENROLL_PROGRAMS, in *,collector,*) enroll_value collector_token >"$WORK/collector.token" ;; esac
+		case ,$ENROLL_PROGRAMS, in *,containers,*) enroll_value containers_token >"$WORK/containers.token" ;; esac
+	)
+	case ,$ENROLL_PROGRAMS, in *,collector,*) OS_TOKEN_FILE=$WORK/collector.token ;; esac
+	case ,$ENROLL_PROGRAMS, in *,containers,*) CT_TOKEN_FILE=$WORK/containers.token ;; esac
+	rm -f "$WORK/enrollment"
+fi
 
 # --- 4. tokens (smoke-collector's first) --------------------------------------------------------
 
@@ -1665,6 +1792,16 @@ if [ "$DO_C" = 1 ]; then
 	schedule
 fi
 
+# The installation succeeded: each program has its own token now, so the enrollment token file
+# is not needed on this host any more.
+if [ -n "$ENROLL_TOKEN_FILE" ]; then
+	if rm -f -- "$ENROLL_TOKEN_FILE"; then
+		say "deleted the enrollment token file $ENROLL_TOKEN_FILE"
+	else
+		warn "could not delete the enrollment token file $ENROLL_TOKEN_FILE; delete it yourself"
+	fi
+fi
+
 # --- 7. first run -------------------------------------------------------------------------------
 
 if [ "$NO_RUN" = 1 ]; then
@@ -1688,7 +1825,13 @@ first_run() {
 	RC=$?
 	set -e
 	case $RC in
-	0) say "$PROG: the first report was accepted" ;;
+	0)
+		if [ "$ENROLL_STATUS" = pending ]; then
+			say "$PROG: first run done; until an Admin approves this host in Smoke its reports wait (see above)"
+		else
+			say "$PROG: the first report was accepted"
+		fi
+		;;
 	1) warn "$PROG first run: configuration error (check $CONF; $PROG print-config)" ;;
 	2)
 		if [ "$IS_C" = 1 ]; then

@@ -444,6 +444,84 @@ else
 	echo "SKIP  no script(1) for the terminal prompt tests"
 fi
 cat /tmp/fakesmoke4.log >>/tmp/all-output
+
+# --- enrollment (--enroll-token-file, spec FR-COL-18 to 21) --------------------------------------
+# A fifth fakesmoke accepts an enrollment token and hands out TOKEN and CTOKEN; while
+# /tmp/pending exists, enrollments are pending and reports get 403 ENROLLMENT_PENDING. The
+# container collector reads the fake Docker Engine of fakesmoke 2.
+MACHINE_ID=5f3c0e1d2b4a69788796a5b4c3d2e1f0
+[ -s /etc/machine-id ] || printf '%s\n' "$MACHINE_ID" >/etc/machine-id
+MACHINE_ID=$(tr -d ' \n' </etc/machine-id)
+printf 'smk_enroll_test_%s\n' "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" >/tmp/etoken
+ETOKEN=$(cat /tmp/etoken)
+/t/fakesmoke -addr :8084 -dir /tmp/www -token-file /t/token -containers-token-file /tmp/ctoken \
+	-enroll-token-file /tmp/etoken -pending-file /tmp/pending -save-enroll /tmp/last-enroll.json >/tmp/fakesmoke5.log 2>&1 &
+URL5=http://localhost:8084
+i=0
+until $fetch "$URL5/downloads/collector/LATEST" >/dev/null 2>&1; do
+	i=$((i + 1)); [ $i -lt 50 ] || { echo "fakesmoke 5 did not start"; cat /tmp/fakesmoke5.log; exit 1; }
+	sleep 0.1
+done
+pipe5() { $fetch "$URL/downloads/collector/install.sh" | sh -s -- --url "$URL5" --insecure-http "$@"; }
+put_etoken() { install -m 0600 "$1" /root/smoke-enroll; }
+
+put_etoken /tmp/etoken
+expect 1 "do not combine it with --token-file" "--enroll-token-file with --token-file is refused" \
+	pipe5 --enroll-token-file /root/smoke-enroll --token-file /t/token $sigflag --yes
+expect 1 "--name is only for --enroll-token-file" "--name without --enroll-token-file is refused" \
+	pipe5 --name web --token-file /t/token $sigflag --yes
+expect 1 "--name may contain only" "--name with a ; is refused" pipe5 --enroll-token-file /root/smoke-enroll --name 'web;01' $sigflag --yes
+expect 0 "SHA-256 hash of /etc/machine-id" "--show-terms --enroll-token-file shows the machine-id hash" \
+	sh /tmp/install.sh --show-terms --lang en --enroll-token-file /root/smoke-enroll
+cp /t/wrong-token /tmp/wrong-token-e
+put_etoken /tmp/wrong-token-e
+expect 1 "invalid, expired or revoked" "a wrong enrollment token stops before anything is installed" \
+	pipe5 --scan os --enroll-token-file /root/smoke-enroll $sigflag --yes
+check "  ...nothing installed and the enrollment token file kept" sh -c '! id smoke-collector >/dev/null 2>&1 &&
+	! [ -e /usr/local/bin/smoke-collector ] && ! [ -e /etc/smoke-collector/config ] && [ -f /root/smoke-enroll ]'
+
+put_etoken /tmp/etoken
+expect 0 "report accepted (HTTP 200, 1 images" "enroll --scan os,docker --name: both programs get their tokens from Smoke" \
+	pipe5 --scan os,docker --enroll-token-file /root/smoke-enroll --name "Billing web 01" $sigflag --yes
+grep -q 'enrolled as asset "Billing web 01" (new host)' /tmp/out && grep -q "report created" /tmp/out &&
+	ok "  ...asset name and new host shown, OS report created" || bad "  ...enrollment output"
+check "  ...enrollment token file deleted" sh -c '! [ -e /root/smoke-enroll ] && grep -q "deleted the enrollment token file /root/smoke-enroll" /tmp/out'
+check "  ...each configuration holds its issued token" sh -c "grep -qx 'token=$TOKEN' /etc/smoke-collector/config &&
+	grep -qx 'token=$CTOKEN' /etc/smoke-collector/containers.config"
+check "  ...one enrollment request: hostname, machine-id hash, name, both programs" sh -c "grep -q '\"programs\":\\[\"collector\",\"containers\"\\]' /tmp/last-enroll.json &&
+	grep -q '\"name\":\"Billing web 01\"' /tmp/last-enroll.json &&
+	grep -q '\"machineIdHash\":\"$(printf 'smoke-collector machine-id:%s' "$MACHINE_ID" | sha256sum | cut -c1-64)\"' /tmp/last-enroll.json &&
+	! grep -q '$MACHINE_ID' /tmp/last-enroll.json && [ \"\$(grep -c 'enrollment enrolled' /tmp/fakesmoke5.log)\" = 1 ]"
+check "  ...terms 2026-11-15.1 recorded with enrollment=yes" sh -c 'grep -qx "terms_version=2026-11-15.1" /etc/smoke-collector/terms-accepted &&
+	grep -qx "enrollment=yes" /etc/smoke-collector/terms-accepted && grep -qx "enrollment=yes" /etc/smoke-collector/containers.terms-accepted'
+
+put_etoken /tmp/etoken
+expect 0 "the enrollment token is not used" "enroll again: programs with a token keep it, no enrollment request" \
+	pipe5 --scan os,docker --enroll-token-file /root/smoke-enroll $sigflag --yes --no-run
+check "  ...still one enrollment, file deleted" sh -c '[ "$(grep -c "enrollment enrolled" /tmp/fakesmoke5.log)" = 1 ] && ! [ -e /root/smoke-enroll ]'
+put_etoken /tmp/etoken
+expect 0 "reinstall: the existing host was recognized" "--replace-token --enroll-token-file enrolls again: a reinstall" \
+	pipe5 --scan os --replace-token --enroll-token-file /root/smoke-enroll $sigflag --yes --no-run
+grep -q '"programs":\["collector"\]' /tmp/last-enroll.json && ok "  ...only smoke-collector's token was asked for" || bad "  ...programs: $(cat /tmp/last-enroll.json)"
+expect 0 "removed" "--uninstall --scan os,docker after enrollment" sh /repo/install.sh --uninstall --scan os,docker
+
+# Approval required: tokens are issued, reports wait (exit 0), and are accepted once approved.
+touch /tmp/pending
+put_etoken /tmp/etoken
+expect 0 "waits for approval in Smoke" "enroll with approval required: installed, first run exits 0" \
+	pipe5 --scan os --enroll-token-file /root/smoke-enroll $sigflag --yes
+grep -q "smoke-collector: report: this host is waiting for approval in Smoke" /tmp/out && ! grep -q "first report was accepted" /tmp/out &&
+	ok "  ...the first run says it waits for approval" || bad "  ...pending first run"
+expect 0 "waiting for approval" "smoke-collector run while pending exits 0" runas "/usr/local/bin/smoke-collector run --insecure-http"
+rm -f /tmp/pending
+expect 0 "asset asset-1" "after approval the next run is accepted" runas "/usr/local/bin/smoke-collector run --insecure-http"
+expect 0 "removed" "--uninstall after the pending enrollment" sh /repo/install.sh --uninstall
+
+cat /tmp/fakesmoke5.log /tmp/last-enroll.json >>/tmp/all-output
+for v in "$ETOKEN" "$MACHINE_ID"; do
+	if grep -qF -- "$v" /tmp/all-output; then echo "printed" >/tmp/out; bad "the enrollment token and the raw machine-id never appear in any output"; break; fi
+done
+grep -qF -- "$ETOKEN" /tmp/all-output || grep -qF -- "$MACHINE_ID" /tmp/all-output || ok "the enrollment token and the raw machine-id never appear in any output"
 if grep -qF -- "$CTOKEN" /tmp/all-output; then echo "token printed" >/tmp/out; bad "the container token never appears in any output"; else ok "the container token never appears in any output"; fi
 
 cat /tmp/fakesmoke2.log >>/tmp/all-output

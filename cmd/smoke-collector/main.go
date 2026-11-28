@@ -5,9 +5,11 @@
 //
 //	smoke-collector run [--dry-run] [--config PATH] [--insecure-http]
 //	smoke-collector print-config [--config PATH] [--insecure-http]
+//	smoke-collector enroll --url URL --token-file FILE --programs LIST --output FILE [--name NAME]
 //	smoke-collector version
 //
-// Exit codes: 0 success (including unchanged), 1 configuration error,
+// Exit codes: 0 success (including unchanged, and a host waiting for enrollment approval:
+// 403 ENROLLMENT_PENDING), 1 configuration error,
 // 2 collection failed, 3 upload rejected, 4 network or server error.
 // With both os and lockfiles, both parts are always attempted (the OS report first) and the
 // exit code is that of the first part that failed. A lockfile path that cannot be read is not a
@@ -32,6 +34,7 @@ import (
 
 	"github.com/aircraft-it/smoke-collector/internal/collect"
 	"github.com/aircraft-it/smoke-collector/internal/config"
+	"github.com/aircraft-it/smoke-collector/internal/enroll"
 	"github.com/aircraft-it/smoke-collector/internal/lockfiles"
 	"github.com/aircraft-it/smoke-collector/internal/upload"
 	"github.com/aircraft-it/smoke-collector/internal/version"
@@ -55,7 +58,7 @@ const usage = `Usage:
       network connection (url and token are not needed).
   smoke-collector print-config [--config PATH] [--insecure-http]
       Show the effective configuration (the token is shortened to 8 characters).
-  smoke-collector version
+%s  smoke-collector version
 
 Configuration: %s (key=value: url, token or token_file,
 scan=os,lockfiles (default os), lockfile=/absolute/path (repeatable, at most 200; the first 50 are read)),
@@ -64,6 +67,8 @@ url and token overridden by %s and %s.
 Exit codes: 0 success, 1 configuration error, 2 collection failed,
 3 upload rejected, 4 network or server error. With os and lockfiles both parts
 run and the code is that of the first part that failed (OS report first).
+A host enrolled with an enrollment token that requires approval exits 0 with a
+line saying it waits for approval in Smoke, and the next run tries again.
 `
 
 // lockfileHints replace the OS report's hints for the lockfile endpoint.
@@ -79,6 +84,10 @@ type app struct {
 	getenv         func(string) string
 	collector      *collect.Collector
 	newUploader    func(endpoint, token string) *upload.Client
+	// newEnroll returns the enroll subcommand (tests replace its HTTP client and paths).
+	newEnroll func() *enroll.Command
+	// pending is set when Smoke answered ENROLLMENT_PENDING (the host waits for approval).
+	pending bool
 }
 
 func main() {
@@ -97,15 +106,23 @@ func main() {
 				HTTP:      upload.NewHTTPClient(),
 			}
 		},
+		newEnroll: func() *enroll.Command {
+			return &enroll.Command{Program: "smoke-collector", Version: version.Version, UserAgent: version.UserAgent(),
+				Stdout: os.Stdout, Stderr: os.Stderr, HTTP: upload.NewHTTPClient()}
+		},
 	}
 	code := a.main(ctx, os.Args[1:])
 	stop()
 	os.Exit(code)
 }
 
+func (a *app) usage(w io.Writer) {
+	fmt.Fprintf(w, usage, fmt.Sprintf(enroll.Usage, "smoke-collector"), config.DefaultPath, config.EnvURL, config.EnvToken)
+}
+
 func (a *app) main(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintf(a.stderr, usage, config.DefaultPath, config.EnvURL, config.EnvToken)
+		a.usage(a.stderr)
 		return exitConfig
 	}
 	switch args[0] {
@@ -113,15 +130,17 @@ func (a *app) main(ctx context.Context, args []string) int {
 		return a.run(ctx, args[1:])
 	case "print-config":
 		return a.printConfig(args[1:])
+	case "enroll":
+		return a.newEnroll().Run(ctx, args[1:])
 	case "version", "--version", "-v":
 		fmt.Fprintf(a.stdout, "smoke-collector %s (%s/%s, %s)\n", version.Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 		return exitOK
 	case "help", "--help", "-h":
-		fmt.Fprintf(a.stdout, usage, config.DefaultPath, config.EnvURL, config.EnvToken)
+		a.usage(a.stdout)
 		return exitOK
 	default:
 		a.errorf("unknown command %q", args[0])
-		fmt.Fprintf(a.stderr, usage, config.DefaultPath, config.EnvURL, config.EnvToken)
+		a.usage(a.stderr)
 		return exitConfig
 	}
 }
@@ -162,7 +181,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 	if cfg.Scanning(config.ScanOS) {
 		code = a.runOS(ctx, cfg)
 	}
-	if cfg.Scanning(config.ScanLockfiles) {
+	// While the host waits for approval, the lockfile report would be refused the same way.
+	if cfg.Scanning(config.ScanLockfiles) && !a.pending {
 		if c := a.runLockfiles(ctx, cfg); code == exitOK {
 			code = c
 		}
@@ -216,6 +236,12 @@ func (a *app) uploader(endpoint string, cfg *config.Config) *upload.Client {
 }
 
 func (a *app) uploadFailed(what string, err error) int {
+	if upload.IsEnrollmentPending(err) {
+		// Not a failure: systemd must not mark the unit failed; the next run tries again.
+		a.pending = true
+		fmt.Fprintf(a.stdout, "smoke-collector: %s: %s\n", what, upload.PendingMessage)
+		return exitOK
+	}
 	a.errorf("%s: %v", what, err)
 	var rejected *upload.RejectedError
 	if errors.As(err, &rejected) {
