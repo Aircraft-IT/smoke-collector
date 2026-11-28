@@ -2,7 +2,7 @@
 GO ?= go
 GOLANGCI_LINT ?= golangci-lint
 BIN := bin
-VERSION ?= 0.3.1-dev
+VERSION ?= 0.6.0-dev
 LDFLAGS := -s -w -X github.com/aircraft-it/smoke-collector/internal/version.Version=$(VERSION)
 
 .PHONY: all build build-linux test lint fmt tidy test-identity test-container-identity test-signing test-install test-all release

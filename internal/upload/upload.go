@@ -110,6 +110,20 @@ var hints = map[int]string{
 	http.StatusTooManyRequests:       "at most 6 reports per token every 10 minutes",
 }
 
+// CodeEnrollmentPending is the error.code of a 403 for a host that was enrolled with an
+// enrollment token requiring approval and is not approved yet (spec FR-COL-20).
+const CodeEnrollmentPending = "ENROLLMENT_PENDING"
+
+// PendingMessage is what the collectors print for CodeEnrollmentPending: not a failure, the next
+// run tries again.
+const PendingMessage = "this host is waiting for approval in Smoke (an Admin approves enrolled hosts on the project page); nothing was stored, the next run tries again"
+
+// IsEnrollmentPending reports whether err is the 403 ENROLLMENT_PENDING refusal.
+func IsEnrollmentPending(err error) bool {
+	var r *RejectedError
+	return errors.As(err, &r) && r.HTTPStatus == http.StatusForbidden && r.Code == CodeEnrollmentPending
+}
+
 // ServerError is a network error or 5xx after all retries: exit code 4.
 type ServerError struct {
 	HTTPStatus int // 0 for network errors

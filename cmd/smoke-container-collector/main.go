@@ -8,9 +8,10 @@
 //
 //	smoke-container-collector run [--dry-run] [--config PATH] [--insecure-http]
 //	smoke-container-collector print-config [--config PATH] [--insecure-http]
+//	smoke-container-collector enroll --url URL --token-file FILE --programs LIST --output FILE [--name NAME]
 //	smoke-container-collector version
 //
-// Exit codes: 0 success, 1 configuration error, 2 collection failed (Docker not reachable),
+// Exit codes: 0 success (also a host waiting for enrollment approval), 1 configuration error, 2 collection failed (Docker not reachable),
 // 3 upload rejected, 4 network or server error.
 package main
 
@@ -31,6 +32,7 @@ import (
 	"github.com/aircraft-it/smoke-collector/internal/config"
 	"github.com/aircraft-it/smoke-collector/internal/containers"
 	"github.com/aircraft-it/smoke-collector/internal/docker"
+	"github.com/aircraft-it/smoke-collector/internal/enroll"
 	"github.com/aircraft-it/smoke-collector/internal/upload"
 	"github.com/aircraft-it/smoke-collector/internal/version"
 )
@@ -57,7 +59,7 @@ const usage = `Usage:
       (it still reads Docker; url and token are not needed).
   smoke-container-collector print-config [--config PATH] [--insecure-http]
       Show the effective configuration (the token is shortened to 8 characters).
-  smoke-container-collector version
+%s  smoke-container-collector version
 
 Configuration: %s (key=value: url, token or token_file, docker_host),
 overridden by %s, %s and %s.
@@ -66,7 +68,9 @@ Docker: only GET /version, /containers/json, /images/{id}/json and
 /containers/{id}/archive (what docker cp reads) are ever requested.
 
 Exit codes: 0 success, 1 configuration error, 2 collection failed (Docker not
-reachable), 3 upload rejected, 4 network or server error.
+reachable), 3 upload rejected, 4 network or server error. A host enrolled with an
+enrollment token that requires approval exits 0 with a line saying it waits for
+approval in Smoke, and the next run tries again.
 `
 
 var spec = config.ContainerCollector
@@ -89,6 +93,8 @@ type app struct {
 	getenv         func(string) string
 	newDocker      func(socket string) dockerAPI
 	newUploader    func(endpoint, token string) *upload.Client
+	// newEnroll returns the enroll subcommand (tests replace its HTTP client and paths).
+	newEnroll func() *enroll.Command
 }
 
 func main() {
@@ -107,6 +113,10 @@ func main() {
 				HTTP:      upload.NewHTTPClient(),
 			}
 		},
+		newEnroll: func() *enroll.Command {
+			return &enroll.Command{Program: program, Version: version.Version, UserAgent: version.UserAgentFor(program),
+				Stdout: os.Stdout, Stderr: os.Stderr, HTTP: upload.NewHTTPClient()}
+		},
 	}
 	code := a.main(ctx, os.Args[1:])
 	stop()
@@ -114,7 +124,7 @@ func main() {
 }
 
 func (a *app) usage(w io.Writer) {
-	fmt.Fprintf(w, usage, spec.Path, spec.EnvURL, spec.EnvToken, spec.EnvDockerHost)
+	fmt.Fprintf(w, usage, fmt.Sprintf(enroll.Usage, program), spec.Path, spec.EnvURL, spec.EnvToken, spec.EnvDockerHost)
 }
 
 func (a *app) main(ctx context.Context, args []string) int {
@@ -127,6 +137,8 @@ func (a *app) main(ctx context.Context, args []string) int {
 		return a.run(ctx, args[1:])
 	case "print-config":
 		return a.printConfig(args[1:])
+	case "enroll":
+		return a.newEnroll().Run(ctx, args[1:])
 	case "version", "--version", "-v":
 		fmt.Fprintf(a.stdout, "%s %s (%s/%s, %s)\n", program, version.Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
 		return exitOK
@@ -208,6 +220,10 @@ func (a *app) run(ctx context.Context, args []string) int {
 	switch {
 	case err == nil:
 		a.printResult(up, result, report, len(body))
+		return exitOK
+	case upload.IsEnrollmentPending(err):
+		// Not a failure: systemd must not mark the unit failed; the next run tries again.
+		fmt.Fprintf(a.stdout, "%s: report: %s\n", program, upload.PendingMessage)
 		return exitOK
 	case errors.As(err, &rejected):
 		a.errorf("%v", err)
